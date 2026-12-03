@@ -1,6 +1,5 @@
 """Clean a talking-head video and export a synced MP4 and SRT."""
 import argparse
-from difflib import SequenceMatcher
 import json
 from pathlib import Path
 import re
@@ -9,7 +8,6 @@ import tempfile
 
 PAUSE = 0.15
 GUARD = 0.045
-FILLERS = re.compile(r"^(?:u+h+|u+m+|e+r+m*|h+m+|m{2,}|[эе]{2,}|а{2,}|м{2,}|б[эе]{2,}|эм+|ну(?=\\b))$")
 
 
 def run(*args):
@@ -25,38 +23,28 @@ def duration(path, stream=None):
     return float(data["streams"][0]["duration"] if stream else data["format"]["duration"])
 
 
+def source_color_args(path):
+    tags = ("color_range", "color_space", "color_transfer", "color_primaries")
+    result = run("ffprobe", "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=" + ",".join((*tags, "pix_fmt")),
+                 "-of", "json", str(path))
+    source = json.loads(result.stdout)["streams"][0]
+    hdr = source.get("color_transfer") in ("arib-std-b67", "smpte2084")
+    args = ["-c:v", "libx265", "-tag:v", "hvc1"] if hdr else ["-c:v", "libx264"]
+    flags = ("-color_range", "-colorspace", "-color_trc", "-color_primaries")
+    for tag, flag in zip(tags, flags, strict=True):
+        if source.get(tag) not in (None, "unknown", "unspecified"):
+            args.extend((flag, source[tag]))
+    if hdr:
+        args.extend(("-pix_fmt", source["pix_fmt"]))
+    return args
+
+
 def recognize(model, audio, language):
     segments, _ = model.transcribe(str(audio), language=language,
                                    word_timestamps=True, vad_filter=True)
     return [(w.start, w.end, w.word.strip(), w.probability)
             for segment in segments for w in (segment.words or []) if w.word.strip()]
-
-
-def normalize(word):
-    return re.sub(r"[^\w]", "", word.casefold())
-
-
-def speech_cuts(words):
-    tokens = [normalize(w[2]) for w in words]
-    cuts = []
-    for i, word in enumerate(words):
-        t = tokens[i]
-        if FILLERS.fullmatch(t) and word[3] >= 0.40:
-            cuts.append((word[0], word[1]))
-            continue
-        # Adjacent false starts and repeated runs. Require the second
-        # version to begin immediately or after a short hesitation.
-        for count in range(min(12, i, len(words) - i), 0, -1):
-            first, second = tokens[i-count:i], tokens[i:i+count]
-            exact = first == second and all(first)
-            near = count >= 5 and SequenceMatcher(None, first, second).ratio() >= 0.84
-            if (exact or near) and word[0] - words[i-1][1] <= 0.7:
-                cuts.append((words[i-count][0], words[i-1][1]))
-                break
-        if (i + 1 < len(words) and word[2].endswith("-") and t
-                and tokens[i+1].startswith(t) and words[i+1][0] - word[1] < 0.5):
-            cuts.append((word[0], word[1]))
-    return cuts
 
 
 def detect(model, audio, language, speed, words=None):
@@ -70,7 +58,7 @@ def detect(model, audio, language, speed, words=None):
     ends = re.findall(r"silence_end: ([0-9.]+)", log)
     total = duration(audio)
     half = PAUSE * speed / 2
-    cuts = speech_cuts(words)
+    cuts = []
     for a, b in zip(starts, ends, strict=True):
         a, b = float(a), float(b)
         # Protect recognized word boundaries, including quiet consonants.
@@ -101,20 +89,6 @@ def keep_ranges(cuts, length):
     if not kept:
         raise ValueError("Edits would remove the whole file")
     return kept
-
-
-def compose(source, edits, speed):
-    """Project cuts detected in the preview back onto original media time."""
-    result = []
-    cursor = 0.0
-    for a, b in source:
-        end = cursor + (b-a) / speed
-        for start, stop in edits:
-            left, right = max(start, cursor), min(stop, end)
-            if right > left:
-                result.append((a + (left-cursor)*speed, a + (right-cursor)*speed))
-        cursor = end
-    return result
 
 
 def graph(ranges, video, speed):
@@ -229,19 +203,16 @@ def main():
         speed = fixed_speed or args.speed or choose_speed(original_words)
         _, cuts = detect(model, source_audio, args.language, speed, original_words)
         ranges = keep_ranges(cuts, length)
-        for _ in range(4):
-            run("ffmpeg", "-v", "error", "-y", "-i", str(source_audio),
-                "-filter_complex", graph(ranges, False, speed), "-map", "[a]", str(preview))
-            words, issues = detect(model, preview, args.language, 1)
-            if not issues:
-                break
-            ranges = compose(ranges, keep_ranges(issues, duration(preview)), speed)
-        else:
-            raise RuntimeError("Speech cleanup did not converge. Review the input before export.")
+        run("ffmpeg", "-v", "error", "-i", str(source_audio),
+            "-filter_complex", graph(ranges, False, speed), "-map", "[a]", str(preview))
+        words = recognize(model, preview, args.language)
+        color_args = source_color_args(args.source)
         run("ffmpeg", "-v", "error", "-i", str(args.source),
             "-filter_complex", graph(ranges, True, speed), "-map", "[v]", "-map", "[a]",
-            "-c:v", "libx264", "-crf", "18", "-fps_mode", "vfr", "-c:a", "aac",
+            *color_args, "-crf", "18", "-fps_mode", "vfr", "-c:a", "aac",
             "-b:a", "192k", "-movflags", "+faststart", str(encoded))
+        run("ffmpeg", "-v", "error", "-xerror", "-i", str(encoded),
+            "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-")
         audio_end, video_end = duration(encoded, "a:0"), duration(encoded, "v:0")
         if max(abs(audio_end-video_end), abs(audio_end-duration(preview))) > 0.10:
             raise RuntimeError("Audio/video duration mismatch")
